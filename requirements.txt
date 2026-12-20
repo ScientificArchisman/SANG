@@ -1,5 +1,5 @@
 # Every package SANG needs, for Python 3.10 on Linux. Install with: pip install --no-deps -r requirements.txt
-# --no-deps keeps insightface from adding the CPU onnxruntime, which overwrites onnxruntime-gpu.
+# --no-deps keeps out the CPU onnxruntime (it overwrites onnxruntime-gpu) and the OpenCV build that needs a display.
 --extra-index-url https://download.pytorch.org/whl/cu121
 absl-py==2.4.0
 certifi==2026.5.20
@@ -50,8 +50,7 @@ nvidia-nvjitlink-cu12==12.9.86
 nvidia-nvtx-cu12==12.1.105
 onnx==1.23.0
 onnxruntime-gpu==1.23.2
-opencv-contrib-python==5.0.0.93
-opencv-python==5.0.0.93
+opencv-python-headless==5.0.0.93
 packaging==24.2
 pillow==11.3.0
 platformdirs==4.10.0
