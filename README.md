@@ -7,16 +7,14 @@ If you also give a short video of the person, the model reads it and moves the f
 ## Installation
 
 SANG needs Linux, an NVIDIA GPU and conda.
-Create a conda environment with Python 3.10, and install PyTorch for your CUDA version into it.
+Create a conda environment with Python 3.10 and the OpenGL libraries that MediaPipe needs.
 
 ```bash
-conda create -n sang python=3.10 -y
-conda activate sang
-pip install torch==2.4.1 --index-url https://download.pytorch.org/whl/cu121
+conda create -y -n sang -c conda-forge --override-channels python=3.10 pip libegl libgles libglvnd
 ```
 
 The setup script `bash_scripts/env.sh` installs everything else.
-It clones LivePortrait and SyncNet into `third_party/`, installs the Python packages, downloads the LivePortrait and MediaPipe weights, and runs two self-checks.
+It clones LivePortrait and SyncNet into `third_party/`, installs the packages in `requirements.txt` (PyTorch 2.4.1 for CUDA 12.1), downloads the LivePortrait and MediaPipe weights, and runs two self-checks.
 
 ```bash
 bash bash_scripts/env.sh install

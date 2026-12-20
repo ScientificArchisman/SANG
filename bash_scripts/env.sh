@@ -3,11 +3,11 @@ REPO_ROOT="${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 cd "$REPO_ROOT"
 mkdir -p slurm_logs
 source "$HOME/miniconda3/etc/profile.d/conda.sh"
-conda activate "${SANG_ENV:-avcodec}"
+conda activate "${SANG_ENV:-sang}"
 export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
-export LD_LIBRARY_PATH="$HOME/miniconda3/envs/gl/lib:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:${LD_LIBRARY_PATH:-}"
 export PATH="$HOME/.local/bin:$PATH"
 export SANG_DATA=/cluster/nvme/projects/ifn/shared/li_shared/archi_data
 export HF_HUB_OFFLINE=1
@@ -15,11 +15,7 @@ export HF_HUB_OFFLINE=1
 install() {
     export HF_HUB_OFFLINE=0
     [ -d third_party/LivePortrait ] || git clone --depth 1 https://github.com/KwaiVGI/LivePortrait third_party/LivePortrait
-    pip install insightface tyro pykalman scikit-image "imageio[ffmpeg]" pytorch-fid scipy \
-                python_speech_features scenedetect
-    pip uninstall -y onnxruntime onnxruntime-gpu || true
-    rm -rf "$(python -c 'import site; print(site.getsitepackages()[0])')/onnxruntime"
-    pip install onnxruntime-gpu==1.23.2
+    pip install --no-deps -r requirements.txt
     python -c "import onnxruntime as o; p = o.get_available_providers(); print('onnxruntime', o.__version__, p); assert 'CUDAExecutionProvider' in p"
     huggingface-cli download KlingTeam/LivePortrait --local-dir third_party/LivePortrait/pretrained_weights \
         --exclude "*animal*" "*.git*"

@@ -9,7 +9,7 @@ SANG. (github.com/megagonlabs/ditto is an unrelated entity-matching model.)
 Runs in Ditto's own conda env (bash bash_scripts/install_ditto.sh), on a GPU node:
     SANG_ENV=ditto sbatch --time=08:00:00 bash_scripts/run.sh scripts/eval/ditto_hdtf.py \\
         --data /cluster/hdd/users/$USER/HDTF --list configs/hdtf_test.csv
-    # then score it (avcodec env, like every other row):
+    # then score it (the sang environment, like every other row):
     sbatch --time=08:00:00 bash_scripts/run.sh scripts/eval/eval_hdtf.py \\
         --data /cluster/hdd/users/$USER/HDTF --list configs/hdtf_test.csv --name ditto --rows ditto
 

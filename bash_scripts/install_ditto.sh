@@ -9,7 +9,7 @@ if [ ! -d "$DITTO/.git" ]; then
 fi
 echo "ditto commit: $(git -C "$DITTO" rev-parse --short HEAD)"
 
-conda env list | grep -qE "^ditto\s" || conda create -y -n ditto python=3.10
+conda env list | grep -qE "^ditto\s" || conda create -y -n ditto -c conda-forge --override-channels python=3.10 pip libegl libgles libglvnd
 conda activate ditto
 pip install "torch==2.5.1" --index-url https://download.pytorch.org/whl/cu121
 pip install librosa tqdm filetype imageio imageio-ffmpeg opencv-python-headless scikit-image cython colored \
@@ -24,7 +24,7 @@ snapshot_download("digital-avatar/ditto-talkinghead", allow_patterns=["ditto_pyt
                   local_dir=sys.argv[1])
 EOF
 ls "$DITTO/checkpoints/ditto_pytorch/models" "$DITTO/checkpoints/ditto_cfg"
-LD_LIBRARY_PATH="$HOME/miniconda3/envs/gl/lib:${LD_LIBRARY_PATH:-}" python -c "
+LD_LIBRARY_PATH="$CONDA_PREFIX/lib:${LD_LIBRARY_PATH:-}" python -c "
 import torch, onnxruntime, librosa, cv2, einops, numpy, mediapipe
 from mediapipe.tasks.python import vision, BaseOptions
 print('torch', torch.__version__, '| ort', onnxruntime.__version__, '| mediapipe', mediapipe.__version__,
