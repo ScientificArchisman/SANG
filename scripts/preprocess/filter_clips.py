@@ -32,8 +32,6 @@ def landmarks_px(frame: np.ndarray):
     if _landmarker is None:
         from mediapipe.tasks.python import vision
         from mediapipe.tasks.python.core.base_options import BaseOptions
-        if not LANDMARKER.exists():
-            raise FileNotFoundError(f"missing {LANDMARKER}; download face_landmarker.task into checkpoints/")
         _landmarker = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
             base_options=BaseOptions(model_asset_path=str(LANDMARKER)),
             running_mode=vision.RunningMode.IMAGE, num_faces=1, output_face_blendshapes=False))

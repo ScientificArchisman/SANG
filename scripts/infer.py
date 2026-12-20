@@ -42,10 +42,7 @@ def main() -> None:
         frames = decode_clip(args.ref, max(1, round(args.footage * FPS)))
         photo = frames[0]
         if args.footage > 0:
-            try:
-                demo = (frames, load_wav(args.ref, 0, len(frames)))
-            except Exception as e:
-                sys.exit(f"cannot read the audio of {args.ref} ({e}); a video without audio needs --footage 0")
+            demo = (frames, load_wav(args.ref, 0, len(frames)))
     else:
         from PIL import Image
         photo = np.asarray(Image.open(args.ref).convert("RGB"))

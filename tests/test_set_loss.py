@@ -99,6 +99,7 @@ def test_train_set_runs_rounds_reports_the_gates_and_stops(tmp_path, monkeypatch
     cache = tmp_path / "cache"
     make_cache(cache)
     train(cache, tmp_path / "gen", "train_eval=false", "demo_tokens=4", "demo_frames=30", "demo_min_frames=10")
+    data = [f"cache_dir={cache}", f"sync_offsets={cache / 'sync_offsets.json'}"]
     calls = iter([0.80, 0.85, 0.70, 0.80, 0.85])
     def motion_eval(*a, **kw):
         r = next(calls)
@@ -106,7 +107,7 @@ def test_train_set_runs_rounds_reports_the_gates_and_stops(tmp_path, monkeypatch
     monkeypatch.setattr(train_set, "motion_eval", motion_eval)
     monkeypatch.setattr(sys, "argv", ["train_set.py", f"gen={tmp_path / 'gen' / 'last.pt'}", f"out_dir={tmp_path / 'set'}",
                                       "rounds=3", "alternations=1", "policy_steps=2", "persons=2", "m=2", "score=es",
-                                      "workers=0", "eval_batches=1", "log_every=1", "steps=2"])
+                                      "workers=0", "eval_batches=1", "log_every=1", "steps=2", *data])
     train_set.main()
     out = capsys.readouterr().out
     assert "STOP after round 2" in out and "es_s1.6" in out and " ed " in out
@@ -114,7 +115,7 @@ def test_train_set_runs_rounds_reports_the_gates_and_stops(tmp_path, monkeypatch
     assert sorted(p.name for p in (tmp_path / "set").iterdir()) == ["round1.pt", "round2.pt"]
     monkeypatch.setattr(sys, "argv", ["train_set.py", f"gen={tmp_path / 'gen' / 'last.pt'}", f"out_dir={tmp_path / 'mb'}",
                                       "rounds=1", "alternations=1", "policy_steps=2", "persons=2", "m=2",
-                                      "workers=0", "eval_batches=1", "log_every=1", "steps=2"])
+                                      "workers=0", "eval_batches=1", "log_every=1", "steps=2", *data])
     train_set.main()
     out = capsys.readouterr().out
     assert "score mbes" in out and "mbes " in out and (tmp_path / "mb" / "round1.pt").exists()

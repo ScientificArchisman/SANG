@@ -52,9 +52,7 @@ def to_measure(rows: list[dict], measured: list[dict], per_video: int, min_frame
 
 
 def measure(args, cache: Path) -> None:
-    from sang.data.sync import SYNCNET, lse
-    if not (SYNCNET / "run_syncnet.py").exists():
-        sys.exit(f"no syncnet_python at {SYNCNET}; follow the installation steps in README.md")
+    from sang.data.sync import lse
     rows = load_index(cache)
     measured = read_measured(cache)
     picks = to_measure(rows, measured, args.per_video, args.min_frames)

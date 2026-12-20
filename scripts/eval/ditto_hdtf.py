@@ -8,10 +8,10 @@ SANG. (github.com/megagonlabs/ditto is an unrelated entity-matching model.)
 
 Runs in Ditto's own conda env (bash bash_scripts/install_ditto.sh), on a GPU node:
     SANG_ENV=ditto sbatch --time=08:00:00 bash_scripts/run.sh scripts/eval/ditto_hdtf.py \\
-        --data /beegfs/work/$USER/HDTF --list configs/hdtf_test.csv
+        --data /cluster/hdd/users/$USER/HDTF --list configs/hdtf_test.csv
     # then score it (avcodec env, like every other row):
     sbatch --time=08:00:00 bash_scripts/run.sh scripts/eval/eval_hdtf.py \\
-        --data /beegfs/work/$USER/HDTF --list configs/hdtf_test.csv --name ditto --rows ditto
+        --data /cluster/hdd/users/$USER/HDTF --list configs/hdtf_test.csv --name ditto --rows ditto
 
 Per clip: source = the clip's frame 0 (as SANG), audio = the clip's first --seconds (16 kHz mono),
 Ditto's offline pipeline with its default settings (50 diffusion steps unless --steps), seeded.
@@ -96,9 +96,6 @@ def main() -> None:
     root = Path(args.ditto_root).resolve()
     model_dir = Path(args.model_dir or root / "checkpoints" / "ditto_pytorch")
     cfg_pkl = Path(args.cfg_pkl or root / "checkpoints" / "ditto_cfg" / "v0.4_hubert_cfg_pytorch.pkl")
-    for p in (root / "inference.py", model_dir, cfg_pkl):
-        if not p.exists():
-            sys.exit(f"missing {p}: run bash bash_scripts/install_ditto.sh on the login node")
     sys.path.insert(0, str(root))
     from inference import run
     from stream_pipeline_offline import StreamSDK

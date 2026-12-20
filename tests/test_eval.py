@@ -72,22 +72,21 @@ def test_lse_survives_non_ascii_syncnet_output(tmp_path, monkeypatch):
 
 
 def test_table():
-    args = argparse.Namespace(name="l42", sampler="g=2,steps=6", gt_latent="runs/latent/pca.pt", gt_k=16)
+    args = argparse.Namespace(name="l42", sampler="g=2,steps=6")
     rows = {"real": {"n_clips": 75, "m": {"LSE-C": 7.161, "CSIM": 0.9}},
             "gt_motion": {"n_clips": 75, "m": {"FID": 16.1, "FVD": 28.0}},
             "sang": {"n_clips": 75, "m": {"FID": 17.466, "FVD": 37.607, "LSE-C": 7.454}}}
     md = ev.markdown(rows, args).splitlines()
     assert md[0].startswith("| Method | n | FID | FVD | CSIM | LSE-C") and len(md) == 5
     assert md[2] == "| Real video | 75 | – | – | 0.900 | 7.161 | – | – | – |"
-    assert md[3].startswith("| Real motion → LivePortrait (ceiling) through 16 codes | 75 | 16.100 | 28.000")
+    assert md[3].startswith("| Real motion → LivePortrait (ceiling) | 75 | 16.100 | 28.000")
     assert md[4].startswith("| SANG-M (l42: g=2,steps=6) | 75 | 17.466 | 37.607 | – | 7.454")
 
 
 def test_calibrated_rows_are_labelled_and_paired_gives_a_bootstrap_dfvd(tmp_path):
-    args = argparse.Namespace(name="spc", sampler="g=2,steps=6", gt_latent=None, gt_k=None)
+    args = argparse.Namespace(name="spc", sampler="g=2,steps=6")
     assert ev.label("sang+own", args) == "SANG-M (spc: g=2,steps=6), calibrated renderer: own"
     assert ev.label("gt_motion", args) == "Real motion → LivePortrait (ceiling)"
-    assert all(ev.label(f"sang+{b}", args).startswith("SANG-M (spc") for b in ev.BG_ARMS)  # every arm has a label
     pd = _load("paired")
     g = np.random.default_rng(0)
     feats = {c: (g.normal(size=(6, 4)), g.normal(size=(6, 4))) for c in "xyz"}
@@ -102,12 +101,25 @@ def test_calibrated_rows_are_labelled_and_paired_gives_a_bootstrap_dfvd(tmp_path
     assert delta > 0 and lo <= delta <= hi
 
 
-def test_jump_is_the_window_start_step_over_the_ordinary_step():
-    y = np.cumsum(np.full((250, 3), 0.1), 0)
-    assert abs(ev.jump(y, [64, 128, 192]) - 1.0) < 1e-9
-    y[128:] += 1.0  # one window starts 1.0 off in every code
-    assert abs(ev.jump(y, [64, 128, 192]) - (2 * 0.1 + 1.1) / 3 / 0.1) < 1e-9
+def test_oracle_edit_rescales_the_head_and_swaps_real_regions():
+    import torch
+    from sang.model.target import M_DIM, WIDE_REGIONS, to_target, wide
+    g = torch.Generator().manual_seed(0)
 
+    def motion(n, amp):
+        m = torch.randn(n, M_DIM, generator=g)
+        m[:, 0] = 1.0
+        m[:, 1:4] = amp * torch.randn(n, 3, generator=g)
+        return m
 
-def test_window_fvd_self_check():
-    _load("window_fvd").self_check()
+    m, real = motion(50, 3.0), {"m": motion(40, 6.0), "span": (5, 45)}
+    out = ev.oracle_edit("hs_real", m, real)
+    assert torch.isclose(ev.head_std(out), ev.head_std(real["m"]), rtol=1e-4)
+    assert torch.allclose(to_target(out)[:, 3:], to_target(m)[:, 3:], atol=1e-4)  # the expression is untouched
+    assert torch.isclose(ev.head_std(ev.oracle_edit("hs_swap", m, real, swap_std=2.5)), torch.tensor(2.5), rtol=1e-4)
+    w, r = wide(ev.oracle_edit("rot", m, real)), wide(real["m"])
+    assert torch.allclose(w[5:45, :3], r[:, :3], atol=1e-4) and torch.allclose(w[:5], wide(m)[:5], atol=1e-4)
+    w, mouth = wide(ev.oracle_edit("mouth", m, real)), WIDE_REGIONS["mouth"]
+    assert torch.allclose(w[5:45][:, mouth], r[:, mouth], atol=1e-4) and torch.allclose(w[:, :3], wide(m)[:, :3], atol=1e-4)
+    rev = wide(ev.oracle_edit("rotrev", m, real))[5:45, :3]
+    assert torch.allclose(rev, r[:, :3].flip(0) - r[-1:, :3] + r[:1, :3], atol=1e-4)

@@ -1,9 +1,8 @@
-cache_dir: /beegfs/work_fast/shared/li_shared/archi_data/talkvid/preprocessed
-sync_offsets: /beegfs/work_fast/shared/li_shared/archi_data/talkvid/preprocessed/sync_offsets_c10.json
+cache_dir: /cluster/nvme/projects/ifn/shared/li_shared/archi_data/talkvid/preprocessed
+sync_offsets: /cluster/nvme/projects/ifn/shared/li_shared/archi_data/talkvid/preprocessed/sync_offsets_c10.json
 out_dir: runs/demo
 val_frac: 0.05
 seed: 0
-init_seed: null
 workers: 8
 frames: 64
 prefix: 10
@@ -30,15 +29,6 @@ p_prefix: 0.5
 t_dist: logit_normal
 t_mean: 0.3
 t_scale: 1.0
-wave2: null
-t_mean2: null
-lam_vel2: null
-self_from: null
-p_self: [0.1, 0.5]
-self_depth: 3
-self_steps: 6
-transport: false  # self-prefix windows: target + m(generated prefix) - m(real prefix), sang.model.scoring.transport
-junction: false   # velocity loss also on the prefix -> window step (flow_loss junction)
 
 lr: 3.0e-4
 min_lr: 1.0e-5

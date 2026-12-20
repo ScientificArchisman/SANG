@@ -44,8 +44,6 @@ def zeros(G) -> list[torch.Tensor]:
 def offsets(G, theta):
     """Inside, G's SPADE modulation carries the offsets theta (zeros() layout; None = unchanged)."""
     hooks, layers = [], spades(G)
-    if theta is not None and [len(t[0]) for t in theta] != [s.mlp_gamma.out_channels for s in layers]:
-        raise ValueError("offsets do not match this decoder's SPADE layers")
     try:
         dev = next(G.parameters()).device
         for s, t in zip(layers, theta or []):

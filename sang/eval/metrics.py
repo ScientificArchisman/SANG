@@ -119,8 +119,6 @@ class I3DFeats:
 
     def __init__(self, device: str = "cuda", path: Path = I3D_PATH):
         import torch
-        if not Path(path).exists():
-            raise FileNotFoundError(f"I3D weights not at {path}; run bash bash_scripts/env.sh install")
         self.m, self.device = torch.jit.load(str(path)).eval().to(device), device
 
     def __call__(self, video: np.ndarray, clip_len: int = 16, batch: int = 8) -> np.ndarray:

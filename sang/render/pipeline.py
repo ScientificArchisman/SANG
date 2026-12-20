@@ -116,7 +116,7 @@ class Talker:
 
     @torch.no_grad()
     def run(self, src: np.ndarray, wav: torch.Tensor, n_frames: int, seed: int = 0, paste: bool = True,
-            batch: int = 16, timer: Timer | None = None, demo: tuple | None = None, render: bool = True):
+            batch: int = 16, timer: Timer | None = None, demo: tuple | None = None, render: bool = True, edit=None):
         """src [H,W,3] uint8, wav [N] 16 kHz -> (frames [n,H,W,3] or, with paste=False, crops [n,512,512,3] uint8,
         motion [n,70], timer). The first window continues from the photo's own motion after `prefix` frames of
         silence. The photo keeps its own lips, as training references do.
@@ -125,7 +125,8 @@ class Talker:
         demo = (frames [T,H,W,3] uint8, wav [T*640]): extra footage of the person, read once (stage 'demo': its
         motion relative to the photo plus its WavLM, encoded to the model's demo tokens). Needs a demo model.
         self.demo_frames is the number of footage frames used (the footage stops at its first shot cut),
-        self.demo_motion their motion [T', 70]."""
+        self.demo_motion their motion [T', 70].
+        edit: motion [n,70] -> motion [n,70], applied before rendering (the eval's oracle arms)."""
         from sang.model.flow import generate
         timer = timer or Timer()
         codec = self.codec
@@ -136,8 +137,6 @@ class Talker:
             ref = self.norm.ref(sm["kp"].to(self.dev), m_src)
         tokens, self.demo_frames, self.demo_motion = None, 0, None
         if demo is not None:
-            if self.model.demo is None:
-                raise ValueError("this checkpoint has no demo encoder (trained with demo_tokens=0)")
             with timer("demo"):
                 d = codec.extract(np.ascontiguousarray(demo[0]))
                 a, b = d["span"]
@@ -155,6 +154,8 @@ class Talker:
             z = generate(self.model, audio, ref, n_frames, window=self.cfg["frames"], n_prefix=self.cfg["prefix"],
                          generator=g, start=first, demo=tokens, **self.sampler)[0]
             m = self.latent.to_motion(z, m_src)
+        if edit is not None:
+            m = edit(m)
         if not render:
             return None, m, timer
         with timer("render"):

@@ -3,12 +3,10 @@
 
     # evaluate (GPU job; ~1 h for 75 clips)
     sbatch --time=16:00:00 bash_scripts/run.sh scripts/eval/eval_hdtf.py \\
-        --ckpt runs/l42_gft/last.pt --data /beegfs/work/$USER/HDTF --rows sang --real-stats --sampler g=2,steps=6 \\
+        --ckpt runs/l42_gft/last.pt --data /cluster/hdd/users/$USER/HDTF --rows sang --real-stats --sampler g=2,steps=6 \\
         --name l42_gft
     # extra footage: a demo model sees the 30 s before a test segment that starts at 60 s
     sbatch ... scripts/eval/eval_hdtf.py --ckpt runs/demo/last.pt ... --start 60 --demo 30 --name demo_s60_d30
-    # the renderer ceiling when the real motion is squeezed through k codes of the motion latent
-    sbatch ... scripts/eval/eval_hdtf.py ... --rows gt_motion --gt-latent runs/latent/pca.pt --gt-k 42 --name lat_pca_k42
 
 Protocol (also written to <out>/protocol.json):
   data      <data>/crops512/*.mp4 (scripts/data/download_hdtf.py): HDTF's official face crop
@@ -20,8 +18,7 @@ Protocol (also written to <out>/protocol.json):
             footage, read once by the model (sang.render.pipeline.Talker.run demo=). The segment is the same for
             every N, so rows with different N score the same frames.
   rows      real       the ground-truth clip itself (LSE and CSIM only: the ceiling of each metric)
-            gt_motion  the clip's real LivePortrait motion (--gt-latent: squeezed through the first --gt-k codes
-                       of a motion latent) and re-rendered from frame 0 through the same renderer and
+            gt_motion  the clip's real LivePortrait motion, re-rendered from frame 0 through the same renderer and
                        paste-back (the renderer ceiling: what perfect audio-to-motion would score)
             sang       SANG generated from audio, rendered with stitching, pasted back into
                        frame 0 with LivePortrait's crop mask so the output is in the GT's frame
@@ -50,15 +47,12 @@ Protocol (also written to <out>/protocol.json):
             gt_motion and sang: the same motion (the same seed) rendered with the calibrated decoder. gated copies
             +own where the held-out footage loss fell (cal_accept), else the frozen row; swap uses the next clip's
             own offsets (is the gain personal?). Compare rows with scripts/eval/paired.py run:row.
-  background --bg (reports/SANG static background control.md, phase 0): the gt_motion and sang rows are rendered
-            with LivePortrait's dense motion probed (sang.eval.background): BG-Drag, the background's DIS-flow
-            displacement in px from the zero-motion render (real clip: from its first frame) on pixels the paste
-            covers, the real clip shows still, no generated head covers and that have texture; bg_real_* the real
-            clip on the same pixels (the floor); BG-Def / Leak / Occ the same read off the renderer's deformation,
-            slot weights and occlusion map. --bg-arms adds rows <row>+<arm> with the same motion: expr (pose, scale and
-            translation held at the photo's), pose (expression held), noscale, notrans, norot, noshape (attribution),
-            lock (identity flow forced where the real clip is still and no head is: the oracle lock), lockf (the same
-            lock with stillness from the --demo footage instead of the test clip: what inference can do).
+  oracle    --oracle (reports/SANG JEPA world models at inference.md, gate G-C; evaluation only, the arms read the
+            test segment): rows sang+<arm>, SANG's motion with the same seed, edited before rendering (oracle_edit).
+            hs_real / hs_foot / hs_swap rescale its head-rotation deviations to the real segment's / the footage's /
+            the previous clip's footage std (does a per-person head range move FVD?); rot, rotrev, mouth, eyes swap in the
+            real segment's rotation, the same played backwards, its mouth or eyes (where does the motion gap sit?).
+            hs_foot and hs_swap need --demo.
 --n-clips N stops after the first N clips that score (a quick paired test).
 Resumable: per-clip results go to <out>/clips/<row>/<clip>.{json,npz}; a rerun skips them.
 """
@@ -84,28 +78,41 @@ from sang.data.audio import load_wav
 SR, FPS, HOP = 16000, 25, 640
 ROWS = ("real", "gt_motion", "sang", "ditto")
 ARMS = ("own", "gated", "swap", "oracle")
-BG_ARMS = ("expr", "pose", "noscale", "notrans", "norot", "noshape", "lock", "lockf")
-SHAPE_KP = (0, 3, 4, 5, 7, 8, 9, 10)  # keypoints outside LivePortrait's lip and eye sets: the head contour
-HOLD = {"expr": slice(0, 7), "pose": slice(7, None), "noscale": slice(0, 1), "notrans": slice(4, 7),
-        "norot": slice(1, 4), "noshape": [7 + 3 * k + j for k in SHAPE_KP for j in range(3)]}  # held at the photo
-BG_KEYS = tuple(f"bg_{k}" for k in ("px", "offset", "drag", "drag95", "drag_near", "jitter", "reject", "real_drag",
-                                     "real_drag95", "real_drag_near", "real_jitter", "real_reject", "def", "leak", "occ",
-                                     "rot_std_px"))
+ORACLE_ARMS = ("hs_real", "hs_foot", "hs_swap", "rot", "rotrev", "mouth", "eyes")
 MOTION_KEYS = ("blinks_per_min", "real_blinks_per_min", "lip_std", "lip_corr", "lip_ccc", "rot_std", "real_rot_std",
                "rot_vel", "real_rot_vel", "copy_ratio", "demo_rot_std", "demo_rot_vel", "demo_blinks_per_min",
-               "pre_ok", "cal_accept", "cal_held0", "cal_held", "cal_theta", "cal_s", "gated_own", "jump", "jump_rot",
-               "real_jump", "real_jump_rot") + BG_KEYS
+               "pre_ok", "cal_accept", "cal_held0", "cal_held", "cal_theta", "cal_s", "gated_own")
 METRICS = ("FID", "FVD", "CSIM", "LSE-C", "LSE-D", "PSNR", "SSIM")
 
 
-def jump(y: np.ndarray, cuts: list) -> float:
-    """Mean |y[c] - y[c-1]| at the window starts `cuts` over the mean frame-to-frame step elsewhere: 1 = the chain
-    joins windows as smoothly as frames move inside them (the real clip, at the same frames, is the noise floor)."""
-    d = np.linalg.norm(np.diff(y, axis=0), axis=1)
-    b = np.array([c - 1 for c in cuts if 1 <= c < len(y)], int)
-    if not len(b) or len(b) == len(d):
-        return float("nan")
-    return float(d[b].mean() / np.delete(d, b).mean())
+def head_std(m: torch.Tensor) -> torch.Tensor:
+    """rot_std's definition: the per-axis std of (pitch, yaw, roll) in degrees, averaged over the 3 axes. m [n,70]."""
+    from sang.model.target import to_target
+    return to_target(m.float())[:, :3].std(0).mean()
+
+
+def oracle_edit(arm: str, m: torch.Tensor, real: dict, foot: torch.Tensor | None = None,
+                swap_std: float | None = None) -> torch.Tensor:
+    """SANG motion m [n,70] edited for one --oracle arm. hs_*: the head rotation keeps its mean and path, its deviations
+    scaled to the target std (head_std of the real segment / the footage motion foot / swap_std). rot, rotrev, mouth,
+    eyes: those columns of the real segment's motion real["m"] (from real["span"][0]); rotrev plays it backwards from
+    the same start. Edits happen in the wide vector, so the expression stays in the head frame."""
+    from sang.model.target import WIDE_REGIONS, from_wide, wide
+    w = wide(m)
+    if arm.startswith("hs_"):
+        s = {"hs_real": lambda: head_std(real["m"]), "hs_foot": lambda: head_std(foot), "hs_swap": lambda: swap_std}[arm]()
+        r = w[:, :3]
+        mu = r.mean(0)
+        w[:, :3] = mu + (r - mu) * (float(s) / r.std(0).mean().clamp_min(1e-6))
+    else:
+        y = wide(real["m"].to(m.device))
+        if arm == "rotrev":
+            y = y.flip(0) - y[-1:] + y[:1]
+        cols = WIDE_REGIONS["rot" if arm.startswith("rot") else arm]
+        s0 = real["span"][0]
+        k = min(len(y), len(w) - s0)
+        w[s0:s0 + k, cols] = y[:k, cols]
+    return from_wide(w, m)
 
 
 def read_list(path: str, data: Path) -> list[Path]:
@@ -139,37 +146,26 @@ class Evaluator:
         self.codec = MotionCodec(device=self.dev)
         self.arc = ArcFace(device=self.dev)
         self.incep, self.i3d = InceptionFeats(self.dev), I3DFeats(self.dev)
-        self.last_t, self.last_stats, self.last_bg, self.read = {}, {}, {}, None
+        self.last_t, self.last_stats, self.read, self.swap_std, self.foot_std = {}, {}, None, None, None
         if "sang" in args.rows or ("ditto" in args.rows and args.real_stats):
             cache = Path(load_cfg(str(REPO / "configs/train_motion.yaml"), [])["cache_dir"])
-            try:
-                self.read = load_readouts(cache / "openness.json")
-            except OSError as e:
-                if args.real_stats:
-                    sys.exit(f"--real-stats needs the openness readouts: {e}")
-                print(f"no openness readouts ({e}): no blink / lip stats", flush=True)
+            self.read = load_readouts(cache / "openness.json")
         if "sang" in args.rows:
             from sang.render.pipeline import Talker
             self.talker = Talker(args.ckpt, args.sampler, self.dev, codec=self.codec)
             print(f"SANG {args.ckpt} (step {self.talker.step}), sampler {self.talker.sampler}", flush=True)
-        if args.gt_latent:
-            from sang.model.latent import MotionLatent
-            self.gt_latent = MotionLatent.unpack(torch.load(args.gt_latent, map_location="cpu",
-                                                            weights_only=False)).to(self.dev)
 
     def gen_sang(self, frames, wav, demo=None, stats=True, arm=""):
         """sang.render.pipeline.Talker; the stage times (source, demo, audio, motion, render, paste; CUDA-synchronised)
-        go into the clip's json. stats=False skips the motion statistics (a calibrated row: the same motion).
-        With --bg the motion is rendered by render_bg (the same calls as Talker.run, probed; arm: a BG arm)."""
+        go into the clip's json. stats=False skips the motion statistics (a calibrated row: the same motion)."""
         a = self.args
-        real = self.real_motion(frames) if a.real_stats and stats else None
+        oracle = arm in ORACLE_ARMS
+        real = self.real_motion(frames) if (a.real_stats and stats) or oracle else None
+        edit = (lambda m: oracle_edit(arm, m, real, self.talker.demo_motion, self.swap_std)) if oracle else None
         gen, m, timer = self.talker.run(frames[0], wav, len(frames), seed=a.seed, demo=demo,
-                                        render=not (a.motion_only or a.bg))
-        if a.bg and not a.motion_only:
-            crop = self.codec.crop_image(np.ascontiguousarray(frames[0]))
-            gen = self.render_bg(self.codec.source_state(crop["img_crop_256x256"]), crop["M_c2o"], frames[0], m,
-                                 self.codec.source_motion(frames[0], crop=crop)["m"], frames, arm,
-                                 None if demo is None else demo[0])
+                                        render=not a.motion_only, edit=edit)
+        if self.talker.demo_motion is not None:
+            self.foot_std = float(head_std(self.talker.demo_motion))
         self.last_t = {f"t_{k}": v for k, v in timer.t.items()}
         if demo is not None:
             self.last_t["demo_frames"] = self.talker.demo_frames
@@ -185,7 +181,7 @@ class Evaluator:
         if self.talker.demo_motion is not None:
             from sang.model.target import to_target
             fy = to_target(self.talker.demo_motion.float().cpu())[:, :3].numpy()
-            self.last_stats.update(demo_rot_std=float(fy.std(0).mean()), demo_rot_vel=float(np.abs(np.diff(fy, axis=0)).mean()))
+            self.last_stats.update(demo_rot_std=self.foot_std, demo_rot_vel=float(np.abs(np.diff(fy, axis=0)).mean()))
             fs = self.motion_stats(self.talker.demo_motion)
             if "blinks_per_min" in fs:
                 self.last_stats["demo_blinks_per_min"] = fs["blinks_per_min"]
@@ -202,18 +198,11 @@ class Evaluator:
 
     def motion_stats(self, m, real=None) -> dict:
         """Blinks and lip opening of the generated motion [n, 70]; against the real clip's when given."""
-        if self.read is None:
-            return {}
         from sang.eval.naturalness import blink_events, ccc
         from sang.model.target import to_target
         y = to_target(m.float())
         lip, eye = self.read["lip"](y).cpu().numpy(), self.read["eye"](y).cpu().numpy()
         out = {"blinks_per_min": len(blink_events(eye)) * 60.0 * FPS / len(eye), "lip_std": float(lip.std())}
-        W = self.talker.cfg["frames"] if hasattr(self, "talker") else 0
-        cuts = list(range(W, len(y), W)) if W else []  # flow.generate starts a window every W frames
-        yn = y.cpu().numpy()
-        if cuts:
-            out.update(jump=jump(yn, cuts), jump_rot=jump(yn[:, :3], cuts))
         if real is not None:
             s0, r = real["span"][0], real["lip"]
             g = lip[s0:s0 + len(r)]
@@ -221,9 +210,6 @@ class Evaluator:
             r = r[:k]
             rot = lambda v: (float(v.std(0).mean()), float(np.abs(np.diff(v, axis=0)).mean()))
             (s_1, v_1), (s_r, v_r) = rot(y[s0:s0 + k, :3].cpu().numpy()), rot(real["y"][:k, :3].numpy())
-            if cuts:
-                ry = real["y"].numpy()
-                out.update(real_jump=jump(ry, [c - s0 for c in cuts]), real_jump_rot=jump(ry[:, :3], [c - s0 for c in cuts]))
             out.update(real_blinks_per_min=len(blink_events(real["eye"])) * 60.0 * FPS / len(real["eye"]),
                        lip_ccc=ccc(g, r), lip_corr=float(np.corrcoef(g, r)[0, 1]),
                        rot_std=s_1, real_rot_std=s_r, rot_vel=v_1, real_rot_vel=v_r)
@@ -267,69 +253,15 @@ class Evaluator:
             log |= {f"oracle_{k}": v for k, v in fl.items()}
         return out | {"log": log}
 
-    def gen_gt_motion(self, frames, wav, arm="", demo=None):
+    def gen_gt_motion(self, frames):
         from sang.render.pipeline import GpuPaster
-        a = self.args
         d = self.codec.extract(frames)
         m = d["m"].float().to(self.dev)
-        if a.gt_latent:
-            m = self.gt_latent.to_motion(self.gt_latent.from_motion(m, m[:1], a.gt_k), m[:1])
         s0 = d["span"][0]
         gt = frames[s0:s0 + len(m)]
         state = self.codec.source_state(d["crops"][0])
-        if a.bg:
-            return self.render_bg(state, d["M_c2o"], gt[0], m, m[:1], gt, arm, None if demo is None else demo[0]), gt
         crops = self.codec.render(state, m.cpu())
         return GpuPaster(d["M_c2o"], gt[0], crops.shape[1], device=self.dev)(crops), gt
-
-    def render_bg(self, state, M_c2o, photo, m, m0, real, arm="", footage=None) -> np.ndarray:
-        """Absolute motion m [n,70] rendered as Talker.run renders it (FP16, 16 frames a call, pasted into photo with
-        M_c2o), with the dense motion probed; sets self.last_bg (sang.eval.background). m0 [1,70], the photo's own
-        motion, is the anchor render and what the attribution arms hold (HOLD); lock forces the identity flow, per
-        frame, where the real clip is still and no head envelope (x_s and x_d hull) is: the oracle lock; lockf takes the
-        stillness from the footage frames instead (protocol B: nothing from the test clip)."""
-        import cv2
-        from sang.eval import background as bgm
-        from sang.render.liveportrait import as3x3
-        from sang.render.pipeline import GpuPaster, crop_mask
-        codec, S = self.codec, 512
-        m, m0 = m.float().cpu().clone(), m0.float().cpu().reshape(1, -1)
-        if arm in HOLD:
-            m[:, HOLD[arm]] = m0[:, HOLD[arm]]
-        M = as3x3(M_c2o)[:2]
-        H, W = photo.shape[:2]
-        px = lambda x: ((x[..., :2] + 1) / 2 * (S - 1)).float().cpu().numpy()  # grid coords -> crop px
-        x_d = px(codec.driving_keypoints(state, m))
-        heads = bgm.head_masks(np.concatenate([np.repeat(px(state["x_s"]), len(x_d), 0), x_d], 1), S)
-        to_crop = lambda fr: (crop_mask(S) >= 0.5) & cv2.warpAffine(
-            bgm.still_mask(fr).astype(np.uint8), M, (S, S), flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP).astype(bool)
-        still = to_crop(real)
-        head = heads.any(0)
-        B64 = bgm.cells(still & ~head).to(self.dev)
-        ref = {}
-        paster = GpuPaster(M_c2o, photo, S, device=self.dev)
-        anchor = paster(torch.cat(list(codec.render_iter(state, m0, half=True, probe=lambda o, i: ref.update(o)))))[0]
-        w, rows = state["f_s"][0].abs().float().mean(0), []
-        if arm in ("lock", "lockf"):  # feathered over one cell inward, so a hard lock edge does not decide the family
-            c = bgm.cells((still if arm == "lock" else to_crop(footage[::5]))[None] & ~heads)  # every 5th: 150 of 750
-            lock = (c * torch.nn.functional.avg_pool2d(c[:, None], 3, 1, 1, count_include_pad=False)[:, 0],
-                    ref["occlusion_map"])
-        else:
-            lock = None
-        gen = np.concatenate([paster(b) for b in codec.render_iter(
-            state, m, batch=16, half=True, probe=lambda o, i: rows.append(bgm.def_stats(o, ref, B64, w)), lock=lock)])
-        foot = np.zeros((H, W), bool)
-        if not paster.empty:
-            foot[paster.y0:paster.y1, paster.x0:paster.x1] = paster.mask[0, 0].cpu().numpy() >= 0.5
-        head_f = cv2.warpAffine(head.astype(np.uint8), M, (W, H), flags=cv2.INTER_NEAREST).astype(bool)
-        self.last_bg = bgm.bg_metrics(gen, real, anchor, foot, head_f, self.args.bg_texture)
-        if B64.sum() > 0:
-            self.last_bg |= {f"bg_{k}": float(torch.cat([r[k] for r in rows]).mean()) for k in rows[0] if k != "slot"}
-            self.last_bg["bg_slot"] = torch.cat([r["slot"] for r in rows]).mean(0).tolist()  # background mass per keypoint
-        from sang.model.target import to_target
-        y = to_target(codec.extract(gen)["m"].float())[:, :3]  # head rotation as the rendered frames show it
-        self.last_bg["bg_rot_std_px"] = float(y.std(0).mean())
-        return gen
 
     def score(self, row: str, clip: Path, out_dir: Path, gen, gt, src, start: int = 0):
         from sang.data.audio import save_wav
@@ -365,8 +297,6 @@ def run(args) -> None:
     out = Path(args.out or REPO / "results" / "hdtf" / args.name)
     (out / "clips").mkdir(parents=True, exist_ok=True)
     clips = read_list(args.list, Path(args.data))
-    if not clips:
-        sys.exit(f"no clips in {args.list}")
     (out / "test_list.txt").write_text("".join(f"{c.stem}\n" for c in clips))
     commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=REPO, capture_output=True,
                             encoding="utf-8", errors="replace").stdout.strip()
@@ -393,7 +323,7 @@ def run(args) -> None:
                 raise ValueError(f"only {len(frames) / FPS:.1f} s after {args.start:g} s")
             wav = load_wav(clip, s0, len(frames))
             demo = None
-            if n_demo and any(r.partition("+")[0] == "sang" or r.endswith("+lockf") for r in todo):
+            if n_demo and any(r.partition("+")[0] == "sang" for r in todo):
                 dfr = decode_clip(str(clip), n_demo, start=s0 - n_demo)
                 demo = (dfr, load_wav(clip, s0 - n_demo, len(dfr)))
             calib = None
@@ -402,6 +332,7 @@ def run(args) -> None:
                     raise ValueError("no renderer calibration (see its [calib] line)")
                 calib = torch.load(cal_dir / f"{clip.stem}.pt")
                 calib["swap"] = torch.load(cal_dir / f"{fitted[(fitted.index(clip.stem) + 1) % len(fitted)]}.pt")["own"]
+            ev.swap_std = ev.foot_std  # hs_swap: the previous clip's footage, another person
             rows_of_clip(ev, args, clip, out, i, len(clips), todo, frames, wav, demo, s0, calib)
             scored += 1
         except Exception as e:
@@ -460,12 +391,13 @@ def rows_of_clip(ev, args, clip, out, i, n, todo, frames, wav, demo, s0, calib=N
             (d / f"{clip.stem}.json").write_text(json.dumps(res))
             print(f"[{i}/{n}] {clip.stem:<28} {row:<9} = {src.name}", flush=True)
             continue
-        ev.last_bg = {}
+        if arm == "hs_swap" and ev.swap_std is None:  # the first clip has no previous footage
+            continue
         with offsets(ev.codec.lp.spade_generator, calib[arm] if arm in ARMS else None):
             if base == "real":
                 gen, gt = frames, frames
             elif base == "gt_motion":
-                gen, gt = ev.gen_gt_motion(frames, wav, arm, demo)
+                gen, gt = ev.gen_gt_motion(frames)
             elif base == "ditto":
                 vid = Path(args.ditto_dir) / f"{clip.stem}.mp4"
                 if not vid.exists():
@@ -475,7 +407,7 @@ def rows_of_clip(ev, args, clip, out, i, n, todo, frames, wav, demo, s0, calib=N
                 ev.last_stats = (ev.motion_stats(ev.codec.extract(gen)["m"], ev.real_motion(frames))
                                  if args.real_stats else {})
             else:
-                gen, gt = ev.gen_sang(frames, wav, demo, stats=not arm, arm=arm)
+                gen, gt = ev.gen_sang(frames, wav, demo, stats=not arm or arm in ORACLE_ARMS, arm=arm)
         if args.motion_only:
             res, feats = {"clip": clip.stem, "frames": len(frames)}, {}
         else:
@@ -486,7 +418,6 @@ def rows_of_clip(ev, args, clip, out, i, n, todo, frames, wav, demo, s0, calib=N
             res.update(ev.last_stats)
         if arm == "own":
             res.update(calib["log"])
-        res.update(ev.last_bg)
         if feats:
             np.savez_compressed(d / f"{clip.stem}.npz", **feats)
         (d / f"{clip.stem}.json").write_text(json.dumps(res))
@@ -499,13 +430,11 @@ def label(row: str, args) -> str:
     if base == "sang":
         s = f"SANG-M ({args.name}: {args.sampler or 'run defaults'})"
     elif base == "gt_motion":
-        s = "Real motion → LivePortrait (ceiling)" + (f" through {args.gt_k} codes" if args.gt_latent else "")
+        s = "Real motion → LivePortrait (ceiling)"
     else:
         s = {"real": "Real video", "ditto": "Ditto"}[base]
-    if arm in BG_ARMS:
-        return s + {"expr": ", expression only", "pose": ", pose only", "noscale": ", scale held",
-                    "notrans": ", translation held", "norot": ", rotation held", "noshape": ", head-contour keypoints held",
-                    "lock": ", oracle background lock", "lockf": ", background lock from the footage"}[arm]
+    if arm in ORACLE_ARMS:
+        return s + f", oracle {arm}"
     return s + (f", calibrated renderer: {arm}" if arm else "")
 
 
@@ -520,7 +449,7 @@ def markdown(rows: dict, args) -> str:
 def summarise(out: Path, args) -> dict:
     from sang.eval.metrics import frechet
     rows = {}
-    for row in [r for b in ROWS for r in (b, *(f"{b}+{a}" for a in ARMS + BG_ARMS))]:
+    for row in [r for b in ROWS for r in (b, *(f"{b}+{a}" for a in ARMS + ORACLE_ARMS))]:
         d = out / "clips" / row
         js = [json.loads(p.read_text()) for p in sorted(d.glob("*.json"))] if d.exists() else []
         if not js:
@@ -579,8 +508,6 @@ def main() -> None:
                                                     "(sang.model.flow.SAMPLER_KEYS); default: the run's guidance and steps")
     ap.add_argument("--real-stats", action="store_true",
                     help="also extract each clip's real motion for the lip / blink / head-rotation stats (~10 s a clip)")
-    ap.add_argument("--gt-latent", default=None, help="ceiling row through a motion latent (scripts/preprocess/fit_latent.py)")
-    ap.add_argument("--gt-k", type=int, default=None, help="--gt-latent: codes kept")
     ap.add_argument("--save-videos", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--calib", nargs="+", default=[], choices=ARMS,
@@ -588,41 +515,14 @@ def main() -> None:
                          "LivePortrait's decoder calibrated per clip; needs --demo")
     ap.add_argument("--calib-stages", nargs=3, type=float, default=[1.0, 0.5, 0.25],
                     help="--calib: loss weights of the appearance extractor's three stages, finest first")
-    ap.add_argument("--bg", action="store_true", help="background stillness metrics on the gt_motion and sang rows")
-    ap.add_argument("--bg-arms", nargs="+", default=[], choices=BG_ARMS,
-                    help="rows <row>+<arm> of gt_motion and sang with the same motion (implies --bg)")
-    ap.add_argument("--bg-texture", type=float, default=5e-5,
-                    help="--bg: smallest structure-tensor eigenvalue of a measured pixel (sang.eval.background.textured)")
     ap.add_argument("--n-clips", type=int, default=0, help="stop after this many scored clips (0 = all)")
     ap.add_argument("--motion-only", action="store_true", help="sang row motion stats only (no rendering)")
+    ap.add_argument("--oracle", nargs="+", default=[], choices=ORACLE_ARMS,
+                    help="rows sang+<arm>: SANG's motion (same seed) with its head range rescaled or a real region "
+                         "swapped in (oracle_edit; evaluation only)")
     args = ap.parse_args()
-    if args.motion_only and args.rows != ["sang"]:
-        sys.exit("--motion-only scores the sang row only: pass --rows sang")
-    if args.calib:
-        if not args.demo or args.motion_only:
-            sys.exit("--calib fits the renderer on the footage and renders with it: pass --demo, not --motion-only")
-        if "gated" in args.calib and "own" not in args.calib:
-            sys.exit("--calib gated chooses between own and the frozen renderer: add own")
-        if not {"gt_motion", "sang"} & set(args.rows):
-            sys.exit("--calib renders the gt_motion and sang rows: pass one of them")
-        args.rows = [r for b in args.rows for r in (b, *(f"{b}+{a}" for a in ARMS
-                                                          if a in args.calib and b in ("gt_motion", "sang")))]
-    args.bg = args.bg or bool(args.bg_arms)
-    if args.bg and (args.calib or args.motion_only):
-        sys.exit("--bg renders the rows itself: not with --calib or --motion-only")
-    if args.bg_arms:
-        if "lockf" in args.bg_arms and not args.demo:
-            sys.exit("--bg-arms lockf takes the stillness from the footage: pass --demo")
-        if not {"gt_motion", "sang"} & set(args.rows):
-            sys.exit("--bg-arms renders the gt_motion and sang rows: pass one of them")
-        args.rows = [r for b in args.rows for r in (b, *(f"{b}+{a}" for a in args.bg_arms
-                                                          if b in ("gt_motion", "sang")))]
-    if args.gt_latent and not args.gt_k:
-        sys.exit("--gt-latent needs --gt-k")
-    if args.demo > args.start:
-        sys.exit("--demo needs --start >= the footage length: the footage comes before the segment")
-    if args.start and "ditto" in args.rows:
-        sys.exit("the Ditto videos cover the first seconds of each clip only: no ditto row with --start")
+    args.rows = [r for b in args.rows for r in (b, *(f"{b}+{a}" for a in args.oracle if b == "sang"),
+                                                *(f"{b}+{a}" for a in ARMS if a in args.calib and b in ("gt_motion", "sang")))]
     run(args)
 
 

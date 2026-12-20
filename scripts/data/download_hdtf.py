@@ -2,7 +2,7 @@
 """Download and process HDTF (Zhang et al., CVPR 2021; CC BY 4.0) the way its authors describe.
 
     pip install yt-dlp
-    python scripts/data/download_hdtf.py --out /beegfs/work/$USER/HDTF --workers 4
+    python scripts/data/download_hdtf.py --out /cluster/hdd/users/$USER/HDTF --workers 4
     # rerun the same line to resume; failures are listed in <out>/failed.tsv
 
 Needs internet (YouTube), so run it on the LOGIN node, not in a GPU job. Steps, per the official
@@ -21,7 +21,6 @@ import argparse
 import json
 import re
 import subprocess
-import sys
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -175,11 +174,6 @@ def main() -> None:
     ap.add_argument("--no-crop", action="store_true", help="only cut clips, skip the 512 face crops")
     ap.add_argument("--keep-raw", action="store_true", help="keep the full downloaded videos (default: delete after cutting)")
     args = ap.parse_args()
-
-    try:
-        import yt_dlp
-    except ImportError:
-        sys.exit("yt-dlp is not installed: pip install yt-dlp")
 
     out = Path(args.out).expanduser().resolve()
     ann, raw, clips, crops = out / "annotations", out / "raw", out / "clips", out / f"crops{args.size}"

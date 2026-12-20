@@ -9,7 +9,7 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
 export LD_LIBRARY_PATH="$HOME/miniconda3/envs/gl/lib:${LD_LIBRARY_PATH:-}"
 export PATH="$HOME/.local/bin:$PATH"
-export SANG_DATA=/beegfs/work_fast/shared/li_shared/archi_data
+export SANG_DATA=/cluster/nvme/projects/ifn/shared/li_shared/archi_data
 export HF_HUB_OFFLINE=1
 
 install() {

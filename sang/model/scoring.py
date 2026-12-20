@@ -1,8 +1,6 @@
 """Proper scoring rules that fine-tune SANG's deployed sampler (scripts/train/train_set.py). There is no critic and no
 reward model: each loss is minimised only by the real motion law.
 """
-import random
-
 import torch
 
 from sang.model.flow import MotionFlowTransformer, flow_times, sample
@@ -16,59 +14,6 @@ def gen_fakes(gen: MotionFlowTransformer, batch: dict, steps: int = 6, g: float 
     keep = batch["demo_keep"].bool() if demo is not None else None
     return sample(gen, batch["audio"], batch["ref"], batch["target"].shape[1], prefix=batch["prefix"], steps=steps,
                   cfg_audio=g, demo=demo, demo_keep=keep, generator=generator)
-
-
-def window_of(batch: dict, i: int, L: int) -> dict:
-    """Window i of a chain batch (prefix [B, P], target [B, K L], audio over P + K L frames, sang.data.dataset.chained):
-    the real frames and audio flow.generate gives window i. Window 0 of a one-window batch is the batch itself."""
-    P = batch["prefix"].shape[1]
-    seq = torch.cat([batch["prefix"], batch["target"]], 1)
-    tpf, s = batch["audio"].shape[1] // seq.shape[1], i * L
-    return {**batch, "prefix": seq[:, s:s + P], "target": seq[:, s + P:s + P + L],
-            "audio": batch["audio"][:, tpf * s:tpf * (s + P + L)]}
-
-
-@torch.no_grad()
-def roll_chain(model: MotionFlowTransformer, batch: dict, n: int, L: int, steps: int = 6, g: float = 2.0,
-               generator: torch.Generator | None = None) -> list[torch.Tensor]:
-    """Windows 0..n-1 of a chain batch generated as flow.generate chains them: window 0 continues the chain's real
-    prefix, every later one the last P frames of the window before it."""
-    P, xs = batch["prefix"].shape[1], []
-    for k in range(n):
-        w = window_of(batch, k, L)
-        if xs:
-            w["prefix"] = xs[-1][:, -P:]
-        xs.append(gen_fakes(model, w, steps, g, generator))
-    return xs
-
-
-def self_prefix(model: MotionFlowTransformer, batch: dict, i: int, L: int, steps: int = 6, g: float = 2.0,
-                generator: torch.Generator | None = None) -> dict:
-    """Window i of a chain batch with the real target and audio but the model's own prefix: the end of its no-grad
-    roll_chain of windows 0..i-1. i = 0 keeps the real prefix."""
-    w = window_of(batch, i, L)
-    if i:
-        w["prefix"] = roll_chain(model, batch, i, L, steps, g, generator)[-1][:, -w["prefix"].shape[1]:]
-    return w
-
-
-@torch.no_grad()
-def transport(model: MotionFlowTransformer, w: dict, prefix_real: torch.Tensor,
-              generator: torch.Generator | None = None) -> dict:
-    """Window w (its prefix generated, its target the real next window) with the target moved to continue the generated
-    prefix: target + m(generated prefix) - m(real prefix), m(c) = E[window | c, audio, photo, footage] read off the
-    model at t = 1, where x1 = noise carries nothing about the window, so x1 - v(x1, 1) is the conditional mean (one
-    shared x1 for both). Without it a (generated prefix, real target) pair teaches a continuation of the REAL past
-    (scheduled sampling is improper, Huszar 2015): a jump at the junction and a prefix the head learns to ignore. With
-    it the target is DAgger's: what the real motion does from the visited state, exact when a window is a fixed
-    residual around a prefix-dependent mean."""
-    x1 = torch.randn(w["target"].shape, device=w["target"].device, generator=generator)
-    B, dev = x1.shape[0], x1.device
-    keep = w.get("demo_keep")
-    kw = dict(prefix_keep=torch.ones(B, dtype=torch.bool, device=dev), beta=torch.ones(B, device=dev),
-              demo=model.encode_demo(w), demo_keep=None if keep is None else keep.bool())
-    mean = lambda p: x1 - model(x1, torch.ones(B, device=dev), w["audio"], w["ref"], prefix=p, **kw).float()
-    return {**w, "target": w["target"] + mean(w["prefix"]) - mean(prefix_real)}
 
 
 def rollout(policy: MotionFlowTransformer, ref_model: MotionFlowTransformer, batch: dict, steps: int = 6,
@@ -114,7 +59,6 @@ def energy(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 def haar(x: torch.Tensor) -> list[torch.Tensor]:
     """Orthonormal Haar levels of x [..., T, C] over time (T a power of 2): the details at 1, 2, 4, ... frames, then
     the window mean (T = 64: 7 levels of 32, 16, 8, 4, 2, 1 and 1 coefficients)."""
-    assert x.shape[-2] & (x.shape[-2] - 1) == 0, "the Haar levels need a power-of-2 window"
     out = []
     while x.shape[-2] > 1:
         a, b = x[..., 0::2, :], x[..., 1::2, :]
@@ -155,21 +99,14 @@ def mbes(x: torch.Tensor, y: torch.Tensor, start: torch.Tensor, decode, c0: torc
 
 def set_loss(policy: MotionFlowTransformer, ref_model: MotionFlowTransformer, batch: dict, m: int = 8,
              steps: int = 6, g: float = 2.0, kl: float = 1.0, w_set: float = 1.0,
-             generator: torch.Generator | None = None, blocks: tuple | None = None,
-             chain: int = 0) -> tuple[torch.Tensor, dict]:
+             generator: torch.Generator | None = None, blocks: tuple | None = None) -> tuple[torch.Tensor, dict]:
     """Proper multi-sample fine-tuning of the sampler: every window of the batch is rolled out m times.
       ed     energy distance between the m samples and the real window, on the standardised codes minus the window's
              last prefix frame
       mbes   with blocks = (decode, c0, cb): the multiscale-block energy score in place of ed
-    loss = w_set score + kl path KL. The score has no reward model to exploit: its minimiser is the data.
-    chain = L > 0: the batch is a chain of K = target frames / L windows and one window i, drawn uniformly, is scored
-    (the active recap). Its prefix is the policy's own no-grad rollout of windows 0..i-1, one independent chain per
-    sample, as inference chains them (Self-Forcing++). The m samples are then draws of window i given only the
-    chain's real start and audio, which the score compares with the real window i: drift from the take counts."""
+    loss = w_set score + kl path KL. The score has no reward model to exploit: its minimiser is the data."""
     B = batch["target"].shape[0]
     rep = {k: v.repeat_interleave(m, 0) for k, v in batch.items()}
-    if chain:
-        rep = self_prefix(policy, rep, random.randrange(batch["target"].shape[1] // chain), chain, steps, g, generator)
     x, path_kl = rollout(policy, ref_model, rep, steps, g, generator)
     loss, parts = kl * path_kl.mean(), {"path_kl": path_kl.mean().detach()}
     x = x.view(B, m, *x.shape[1:])

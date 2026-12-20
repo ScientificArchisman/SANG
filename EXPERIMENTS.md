@@ -13,14 +13,14 @@ It installs LivePortrait, SyncNet, the ArcFace, I3D and Inception models for the
 bash bash_scripts/env.sh install
 ```
 
-`bash_scripts/env.sh` points `SANG_DATA` at the shared TalkVid folder on BeeGFS and keeps the Hugging Face Hub offline inside jobs.
+`bash_scripts/env.sh` points `SANG_DATA` at the shared TalkVid folder and keeps the Hugging Face Hub offline inside jobs.
 The motion cache, the sync offsets and the motion latent `runs/latent/pca.pt` already exist there, so training can start right away.
 The preprocessing steps that build them are in the README of `main`.
 
 The HDTF commands below use this folder, so set it in your shell first.
 
 ```bash
-HDTF=/beegfs/work/$USER/HDTF
+HDTF=/cluster/hdd/users/$USER/HDTF
 ```
 
 ## 1. Ditto on HDTF
@@ -110,28 +110,31 @@ The naturalness script measures lip sync, lip closures and blinks on 300 validat
 It needs `openness.json` in the motion cache, which `scripts/eval/calibrate_openness.py` writes.
 
 ```bash
-sbatch bash_scripts/run.sh scripts/eval/naturalness.py --ckpt runs/mbes/round4.pt --sync-offsets /beegfs/work_fast/shared/li_shared/archi_data/talkvid/preprocessed/sync_offsets_c10.json --variants g=2,steps=6 --name r4
+sbatch bash_scripts/run.sh scripts/eval/naturalness.py --ckpt runs/mbes/round4.pt --sync-offsets /cluster/nvme/projects/ifn/shared/li_shared/archi_data/talkvid/preprocessed/sync_offsets_c10.json --variants g=2,steps=6 --name r4
 ```
 
 ## Current experiment
 
-Shape-locked SPADE calibration fits per-channel offsets on the modulation of LivePortrait's 18 SPADE layers to each person's footage, rendered from the test photo.
-The code is in `sang/render/calibrate.py`, and `--calib` in the HDTF evaluation adds the calibrated rows.
-The three jobs below share one set of options: one renders the real motion, and the other two render r4's motion at seeds 0 and 1.
+Gate G-C of `reports/SANG JEPA world models at inference.md`: does giving each person the right head range lower FVD, and where does r4's motion gap sit?
+`--oracle` adds rows `sang+<arm>` that render r4's motion (same seed) after an evaluation-only edit (`oracle_edit` in `scripts/eval/eval_hdtf.py`):
+
+- `hs_real`, `hs_foot`, `hs_swap`: head-rotation deviations rescaled to the real segment's, the footage's, or another person's footage std.
+- `rot`, `rotrev`, `mouth`, `eyes`: the real segment's rotation, the same played backwards, its mouth or its eyes swapped in.
 
 ```bash
-CAL="--data $HDTF --ckpt runs/mbes/round4.pt --sampler g=2,steps=6 --start 60 --demo 30 --calib own gated swap oracle"
-sbatch --time=12:00:00 bash_scripts/run.sh scripts/eval/eval_hdtf.py $CAL --rows gt_motion --name spc_gt
-sbatch --time=12:00:00 bash_scripts/run.sh scripts/eval/eval_hdtf.py $CAL --rows sang --real-stats --seed 0 --name spc_s0
-sbatch --time=12:00:00 bash_scripts/run.sh scripts/eval/eval_hdtf.py $CAL --rows sang --real-stats --seed 1 --name spc_s1
+GC="--data $HDTF --ckpt runs/mbes/round4.pt --sampler g=2,steps=6 --start 60 --demo 30 --rows sang --real-stats --oracle hs_real hs_foot hs_swap rot rotrev mouth eyes"
+sbatch --time=16:00:00 bash_scripts/run.sh scripts/eval/eval_hdtf.py $GC --seed 0 --name gc_s0
+sbatch --time=16:00:00 bash_scripts/run.sh scripts/eval/eval_hdtf.py $GC --seed 1 --name gc_s1
 ```
 
-Each job first fits every clip and stops within minutes if the pre-flight check fails on any of the first five clips.
-Compare each arm with the frozen renderer in the same run.
+Pass: `hs_real` at least 1.0 FVD below `sang` on both seeds, `hs_foot` keeping at least half of that, `hs_swap` giving nothing. Watch the videos at the largest head turns.
+If `hs_real` fails on both seeds, motion-side HDTF FVD work stops and the renderer oracle comes next.
 
 ```bash
-python scripts/eval/paired.py spc_s0:sang spc_s0:sang+own spc_s0:sang+gated spc_s0:sang+swap spc_s0:sang+oracle
+python scripts/eval/paired.py gc_s0:sang gc_s0:sang+hs_real gc_s0:sang+hs_foot gc_s0:sang+hs_swap gc_s0:sang+rot gc_s0:sang+rotrev gc_s0:sang+mouth gc_s0:sang+eyes
 ```
+
+The earlier shape-locked SPADE calibration (`--calib`, runs `spc_gt`, `spc_s0`, `spc_s1`) has no recorded result; check `results/hdtf/spc_*` on the cluster.
 
 ## Moving work between branches
 

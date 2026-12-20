@@ -1,5 +1,4 @@
 """The motion cache as training and evaluation read it: the speaker split, the photo normalisation and windows."""
-import copy
 import hashlib
 import random
 import time
@@ -95,8 +94,6 @@ class MotionWindows(Dataset):
         self.peers = [[j for j in by_video[Path(r["path"]).parent.name] if j != i] for i, r in enumerate(self.rows)]
         self.shifts = shifts or {}
         self.fixed = fixed
-        if not self.rows:
-            raise ValueError(f"no clip has {L + P} frames")
         self.mem = None
         if preload:
             from concurrent.futures import ThreadPoolExecutor
@@ -152,25 +149,6 @@ class MotionWindows(Dataset):
         return out
 
 
-def chained(ds: MotionWindows, K: int) -> MotionWindows:
-    """ds's clips as windows of P + K L frames: the K windows inference chains (sang.model.scoring.window_of splits
-    them). Shares ds's preloaded clips, so nothing is read twice.
-    shortcut: footage peers are long clips too, so a person needs two clips of P + K L frames; keep short peers if
-    too few persons remain."""
-    span = ds.P + K * ds.L
-    keep = [i for i, r in enumerate(ds.rows) if r["n"] >= span]
-    if not keep:
-        raise ValueError(f"no clip has {span} frames")
-    new = {i: j for j, i in enumerate(keep)}
-    c = copy.copy(ds)
-    c.L, c.rows = K * ds.L, [ds.rows[i] for i in keep]
-    c.mem = [ds.mem[i] for i in keep] if ds.mem is not None else None
-    c.peers = [[new[p] for p in ds.peers[i] if p in new] for i in keep]
-    print(f"  chains of {K} windows ({span} frames): {len(keep)}/{len(ds.rows)} clips, "
-          f"{len({Path(r['path']).parent.name for r in c.rows})} persons", flush=True)
-    return c
-
-
 class PersonSets(Dataset):
     """K windows of one person (a video directory) that all read the same footage: one stretch of a clip that none of
     the K windows comes from, so the real windows are held out from what the generator sees (scripts/train/train_set.py
@@ -178,8 +156,6 @@ class PersonSets(Dataset):
     MotionWindows gives."""
 
     def __init__(self, ds: MotionWindows, K: int, fixed: bool = False):
-        if not ds.demo:
-            raise ValueError("PersonSets needs footage (demo > 0)")
         by_video = {}
         for j, r in enumerate(ds.rows):
             by_video.setdefault(Path(r["path"]).parent.name, []).append(j)

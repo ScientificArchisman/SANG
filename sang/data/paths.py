@@ -20,8 +20,6 @@ def load_index(cache_dir: Path) -> list[dict]:
     rows = []
     for f in sorted(cache_dir.glob("index_*.jsonl")):
         rows += [json.loads(l) for l in f.read_text().splitlines() if l.strip()]
-    if not rows:
-        raise SystemExit(f"no index_*.jsonl in {cache_dir}; run scripts/preprocess/cache_motion.py first")
     for r in rows:
         p = Path(r["path"])
         r["path"] = str(cache_dir / p.parent.name / p.name)

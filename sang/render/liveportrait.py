@@ -7,8 +7,6 @@ Crops: every clip is cropped with ONE fixed box (upstream's driving convention, 
 boxes, no rotation), truncated at the first shot cut (CUT_JUMP / CUT_SCALE / MAX_WANDER, in median box sides).
 Per-frame source-style crops chase and counter-rotate with the head and cancel translation and roll out of the
 motion. The source photo is cropped the same way, so cached motion and the photo share a frame.
-
-Upstream symbols follow KwaiVGI/LivePortrait as of 2026-09; `api_check()` checks them at construction.
 """
 import contextlib
 import os
@@ -33,11 +31,6 @@ MAX_WANDER = 0.35
 
 
 def _require_repo() -> None:
-    if not (LP / "src" / "live_portrait_wrapper.py").exists():
-        raise FileNotFoundError(
-            f"LivePortrait is not installed at {LP}.\n"
-            "Follow the installation steps in README.md."
-        )
     if str(LP) not in sys.path:
         sys.path.insert(0, str(LP))
 
@@ -170,9 +163,6 @@ class MotionCodec:
         cfg.flag_use_half_precision = False
         cfg.flag_force_cpu = device == "cpu"
         cfg.device_id = 0
-        for p in (cfg.checkpoint_F, cfg.checkpoint_M, cfg.checkpoint_G, cfg.checkpoint_W, cfg.checkpoint_S):
-            if not Path(p).exists():
-                raise FileNotFoundError(f"missing renderer weight {p}; follow the installation steps in README.md")
 
         self.lp = LivePortraitWrapper(inference_cfg=cfg)
         crop_cfg = CropConfig()
@@ -187,7 +177,6 @@ class MotionCodec:
             self.cropper = Cropper(crop_cfg=crop_cfg, device_id=0, flag_force_cpu=device == "cpu")
         print(f"MotionCodec: {ort_report(self.cropper, threads)}", flush=True)
         self.device = device
-        api_check(self)
 
     def landmarks(self, frame: np.ndarray) -> np.ndarray | None:
         """RGB uint8 frame -> 203 refined landmarks in image coordinates, largest face; None if none.
@@ -329,48 +318,15 @@ class MotionCodec:
         return d["scale"].reshape(-1, 1, 1) * (s["x_c"] @ R_d + d["exp"]) + t.reshape(-1, 1, 3)
 
     @torch.no_grad()
-    def render_iter(self, s: dict, m: torch.Tensor, batch: int = 16, half: bool = False, probe=None,
-                    lock: tuple | None = None):
+    def render_iter(self, s: dict, m: torch.Tensor, batch: int = 16, half: bool = False):
         """Yields [b, 512, 512, 3] uint8 GPU frames, `batch` at a time (see `render`). Stitching keeps the background
-        still. probe(dm, i) gets each batch's dense-motion outputs (sang.eval.background.def_stats) and its first frame.
-        lock = (cells [T, 64, 64] in 0..1, occ_ref [1, 1, 64, 64]): those cells of frame t take slot 0, the identity
-        flow (logit +20), and the reference occlusion map (the oracle lock)."""
+        still."""
         x_d_all = self.driving_keypoints(s, m)
         for i in range(0, len(x_d_all), batch):
-            with self.dense_hooks(probe, i, None if lock is None else (lock[0][i:i + batch], lock[1])):
-                f = self.warped(s, x_d_all[i:i + batch], half)
+            f = self.warped(s, x_d_all[i:i + batch], half)
             with torch.autocast("cuda", dtype=torch.float16, enabled=half and self.device != "cpu"):
                 img = self.lp.spade_generator(feature=f)
             yield (img.float().clamp(0, 1) * 255).clamp(0, 255).to(torch.uint8).permute(0, 2, 3, 1)
-
-    @contextlib.contextmanager
-    def dense_hooks(self, probe, i: int, lock: tuple | None):
-        """render_iter's probe and lock as forward hooks on LivePortrait's dense motion (its `mask` conv gives the 22 slot
-        logits; its output dict holds mask, deformation and occlusion_map), removed on exit."""
-        if probe is None and lock is None:
-            yield
-            return
-        dm = self.lp.warping_module.dense_motion_network
-        hooks = []
-        if lock is not None:
-            c = lock[0].to(self.device)
-            hooks.append(dm.mask.register_forward_hook(
-                lambda mod, inp, z: torch.cat([z[:, :1] + 20 * c[:, None, None].to(z.dtype), z[:, 1:]], 1)))
-
-        def on_out(mod, inp, o):
-            if lock is not None and "occlusion_map" in o:
-                w = c[:, None].to(o["occlusion_map"].dtype)
-                o["occlusion_map"] = o["occlusion_map"] * (1 - w) + lock[1].to(self.device, w.dtype) * w
-            if probe is not None:
-                probe(o, i)
-            return o
-
-        hooks.append(dm.register_forward_hook(on_out))
-        try:
-            yield
-        finally:
-            for h in hooks:
-                h.remove()
 
     def warped(self, s: dict, x_d: torch.Tensor, half: bool = False) -> torch.Tensor:
         """The source's features warped to driving keypoints x_d [b, 21, 3], after stitching: the decoder's input
@@ -380,21 +336,6 @@ class MotionCodec:
         with torch.autocast("cuda", dtype=torch.float16, enabled=half and self.device != "cpu"):
             return self.lp.warping_module(s["f_s"].expand(len(x_d), *s["f_s"].shape[1:]), kp_source=x_s,
                                           kp_driving=x_d)["out"]
-
-
-NEEDED = {"lp": ("get_kp_info", "extract_feature_3d", "transform_keypoint", "stitching", "prepare_source",
-                 "warping_module", "spade_generator"),
-          "cropper": ("face_analysis_wrapper", "human_landmark_runner")}
-
-
-def api_check(codec: "MotionCodec") -> None:
-    """Fail at construction, not 9 GPU-hours into a cache build, if upstream renamed something."""
-    missing = [f"{obj}.{name}" for obj, names in NEEDED.items()
-               for name in names if not hasattr(getattr(codec, obj), name)]
-    if missing:
-        raise AttributeError(
-            "LivePortrait API moved; these are gone: " + ", ".join(missing) +
-            "\nFix the names in sang/render/liveportrait.py (NEEDED) against the installed src/.")
 
 
 def self_check() -> None:

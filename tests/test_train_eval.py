@@ -56,16 +56,3 @@ def test_train_eval_leaves_the_run_bit_identical(tmp_path):
     for part in ("model", "ema"):
         assert all(torch.equal(a[part][k], b[part][k]) for k in a[part])
 
-
-
-def test_init_seed_changes_the_weights_not_the_split(tmp_path):
-    cache = tmp_path / "cache"
-    make_cache(cache)
-    a = train(cache, tmp_path / "a", "train_eval=false")
-    b = train(cache, tmp_path / "b", "train_eval=false", "init_seed=1")
-    split = lambda s: next(l for l in s.splitlines() if "unseen val speakers" in l)
-    assert split(a) == split(b) and "init seed 1 (split seed 0)" in b and "init seed" not in a
-    wa = torch.load(tmp_path / "a" / "last.pt", weights_only=False)["model"]
-    wb = torch.load(tmp_path / "b" / "last.pt", weights_only=False)["model"]
-    assert any(not torch.equal(wa[k], wb[k]) for k in wa)
-

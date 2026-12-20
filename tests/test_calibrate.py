@@ -4,7 +4,6 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -55,7 +54,7 @@ def kp_reader():
     return lambda img: cal.keypoints(lp, img)
 
 
-def test_zero_offsets_change_nothing_and_a_mismatch_is_refused():
+def test_zero_offsets_change_nothing():
     torch.manual_seed(0)
     G, X = Decoder(), torch.randn(2, 4, 8, 8)
     with torch.no_grad():
@@ -66,8 +65,6 @@ def test_zero_offsets_change_nothing_and_a_mismatch_is_refused():
             assert not torch.allclose(G(feature=X), y)
         assert torch.equal(G(feature=X), y)
     assert [t.shape for t in cal.zeros(G)] == [(4, 6), (4, 6)]
-    with pytest.raises(ValueError), cal.offsets(G, cal.zeros(G)[:1]):
-        pass
 
 
 def test_the_amplitude_term_ignores_a_small_shift_but_not_blur():
