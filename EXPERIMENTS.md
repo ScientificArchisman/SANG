@@ -115,23 +115,26 @@ sbatch bash_scripts/run.sh scripts/eval/naturalness.py --ckpt runs/mbes/round4.p
 
 ## Current experiment
 
-Gate G-C of `reports/SANG JEPA world models at inference.md`: does giving each person the right head range lower FVD, and where does r4's motion gap sit?
+Gate G-C of `reports/SANG JEPA world models at inference.md` and step 1 of `reports/SANG footage prior test time loop.md`: does giving each person the right head motion lower FVD and jitter, and where does r4's motion gap sit?
 `--oracle` adds rows `sang+<arm>` that render r4's motion (same seed) after an evaluation-only edit (`oracle_edit` in `scripts/eval/eval_hdtf.py`):
 
 - `hs_real`, `hs_foot`, `hs_swap`: head-rotation deviations rescaled to the real segment's, the footage's, or another person's footage std.
+- `ot_real`, `ot_foot`, `ot_pop`, `ot_swap`: the head moved to the motion spectrum of the real segment, the footage (the method), the average person or another person's footage, with the least change (`sang/model/head_law.py`). The run first fits the population's laws and the shrinkage on TalkVid's validation speakers and prints them in the `head laws` line.
 - `rot`, `rotrev`, `mouth`, `eyes`: the real segment's rotation, the same played backwards, its mouth or its eyes swapped in.
 
 ```bash
-GC="--data $HDTF --ckpt runs/mbes/round4.pt --sampler g=2,steps=6 --start 60 --demo 30 --rows sang --real-stats --oracle hs_real hs_foot hs_swap rot rotrev mouth eyes"
+GC="--data $HDTF --ckpt runs/mbes/round4.pt --sampler g=2,steps=6 --start 60 --demo 30 --rows sang --real-stats --oracle hs_real hs_foot hs_swap ot_real ot_foot ot_pop ot_swap rot rotrev mouth eyes"
 sbatch --time=16:00:00 bash_scripts/run.sh scripts/eval/eval_hdtf.py $GC --seed 0 --name gc_s0
 sbatch --time=16:00:00 bash_scripts/run.sh scripts/eval/eval_hdtf.py $GC --seed 1 --name gc_s1
 ```
 
-Pass: `hs_real` at least 1.0 FVD below `sang` on both seeds, `hs_foot` keeping at least half of that, `hs_swap` giving nothing. Watch the videos at the largest head turns.
-If `hs_real` fails on both seeds, motion-side HDTF FVD work stops and the renderer oracle comes next.
+FVD pass: `ot_foot` at least 1.0 below `sang` on both seeds, and at least 0.5 below `ot_swap`.
+Jitter pass, even without an FVD gain: on both seeds `rot_rev` closes at least 40 % of the gap between `sang` and `real_rot_rev`, FVD is not worse, LSE-C stays within 0.05 and CSIM within 0.005. Watch the videos, above all at the largest head turns: slow turns can overshoot.
+On the Mac, with 5 s of footage and the shrinkage fitted on other people, `rot_rev` went from 3.06 / 3.01 to 2.14 / 2.17 (real 1.33, two seeds). FVD is not known yet.
+If both `ot_real` and `hs_real` gain less than 1.0 FVD on both seeds, motion-side HDTF FVD work stops and the renderer oracle comes next.
 
 ```bash
-python scripts/eval/paired.py gc_s0:sang gc_s0:sang+hs_real gc_s0:sang+hs_foot gc_s0:sang+hs_swap gc_s0:sang+rot gc_s0:sang+rotrev gc_s0:sang+mouth gc_s0:sang+eyes
+for s in gc_s0 gc_s1; do python scripts/eval/paired.py ${s}:sang{,+hs_real,+hs_foot,+hs_swap,+ot_real,+ot_foot,+ot_pop,+ot_swap,+rot,+rotrev,+mouth,+eyes}; done
 ```
 
 The earlier shape-locked SPADE calibration (`--calib`, runs `spc_gt`, `spc_s0`, `spc_s1`) has no recorded result; check `results/hdtf/spc_*` on the cluster.

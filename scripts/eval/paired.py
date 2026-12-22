@@ -5,10 +5,11 @@
     python scripts/eval/paired.py spc_s0:sang spc_s0:sang+own spc_s0:sang+swap   # rows of one run (default row: sang)
 
 Per run: FVD, FID, CSIM and LSE-C (rendered runs), dFVD against the reference with a 95 % bootstrap interval over
-clips (each resample re-pools the I3D features of the same clips for both runs), mean lip CCC, head range and speed as % of real, blinks, median
-copy_ratio, and the clips whose head std error |rot_std - real_rot_std| is smaller than the reference's (37 of 57 is a two-sided sign
-test at p = 0.033). With footage (--demo) it also prints whether the footage predicts the segment: the leave-one-out
-R^2 of each real statistic from the footage's own, over the population mean.
+clips (each resample re-pools the I3D features of the same clips for both runs), mean lip CCC, head range and speed as
+% of real, head direction reversals per second (jitter), blinks, median copy_ratio, and the clips whose head std error
+|rot_std - real_rot_std| is smaller than the reference's (37 of 57 is a two-sided sign test at p = 0.033). With
+footage (--demo) it also prints whether the footage predicts the segment: the leave-one-out R^2 of each real statistic
+from the footage's own, over the population mean.
 """
 import argparse
 import json
@@ -72,6 +73,7 @@ def main() -> None:
         out = {"lip_ccc": np.nanmean(col(r, "lip_ccc")),
                "head %": 100 * np.nanmean(col(r, "rot_std")) / np.nanmean(real),
                "speed %": 100 * np.nanmean(col(r, "rot_vel")) / np.nanmean(col(r, "real_rot_vel")),
+               "rev/s": np.nanmean(col(r, "rot_rev")), "real rev/s": np.nanmean(col(r, "real_rot_rev")),
                "blinks": np.nanmean(col(r, "blinks_per_min")), "copy_ratio": np.nanmedian(col(r, "copy_ratio")),
                "head err": np.nanmean(err), "t_motion": np.nanmedian(col(r, "t_motion"))}
         name, _, row = r.partition(":")

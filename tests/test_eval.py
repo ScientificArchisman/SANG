@@ -116,10 +116,38 @@ def test_oracle_edit_rescales_the_head_and_swaps_real_regions():
     out = ev.oracle_edit("hs_real", m, real)
     assert torch.isclose(ev.head_std(out), ev.head_std(real["m"]), rtol=1e-4)
     assert torch.allclose(to_target(out)[:, 3:], to_target(m)[:, 3:], atol=1e-4)  # the expression is untouched
-    assert torch.isclose(ev.head_std(ev.oracle_edit("hs_swap", m, real, swap_std=2.5)), torch.tensor(2.5), rtol=1e-4)
+    swap = motion(60, 9.0)
+    assert torch.isclose(ev.head_std(ev.oracle_edit("hs_swap", m, real, swap=swap)), ev.head_std(swap), rtol=1e-4)
     w, r = wide(ev.oracle_edit("rot", m, real)), wide(real["m"])
     assert torch.allclose(w[5:45, :3], r[:, :3], atol=1e-4) and torch.allclose(w[:5], wide(m)[:5], atol=1e-4)
     w, mouth = wide(ev.oracle_edit("mouth", m, real)), WIDE_REGIONS["mouth"]
     assert torch.allclose(w[5:45][:, mouth], r[:, mouth], atol=1e-4) and torch.allclose(w[:, :3], wide(m)[:, :3], atol=1e-4)
     rev = wide(ev.oracle_edit("rotrev", m, real))[5:45, :3]
     assert torch.allclose(rev, r[:, :3].flip(0) - r[-1:, :3] + r[:1, :3], atol=1e-4)
+
+
+def test_the_spectrum_arms_move_only_the_head_and_reversals_count_jitter():
+    import torch
+    from sang.model.head_law import HEAD, law
+    from sang.model.target import M_DIM, wide
+    g = torch.Generator().manual_seed(0)
+
+    def motion(n, amp):
+        m = torch.randn(n, M_DIM, generator=g)
+        m[:, 0] = 1.0
+        m[:, 1:6] = amp * torch.randn(n, 5, generator=g)
+        return m
+
+    m, real, foot, swap = motion(250, 3.0), {"m": motion(250, 1.0), "span": (0, 250)}, motion(750, 1.0), motion(750, 2.0)
+    laws = {"unit": torch.ones(5).double(), "P0": law(wide(motion(5000, 1.5))[:, HEAD].double(), 250),
+            "Q0": law(wide(motion(5000, 3.0))[:, HEAD].double(), 250), "k_foot": torch.full((4,), 100.0).double(),
+            "k_gen": torch.full((4,), 100.0).double()}
+    std, rest = {}, [c for c in range(69) if c not in HEAD]
+    for arm in ("ot_real", "ot_foot", "ot_pop", "ot_swap"):
+        w = wide(ev.oracle_edit(arm, m, real, foot, swap, laws))
+        assert torch.allclose(w[:, rest], wide(m)[:, rest], atol=1e-3)
+        std[arm] = float(w[:, HEAD].std(0).mean())
+    assert abs(std["ot_real"] - 1.0) < 0.15 and std["ot_foot"] < std["ot_pop"] < std["ot_swap"] < 2.2
+    zigzag = np.zeros((101, 3))
+    zigzag[1::2, 0] = 1.0
+    assert ev.reversals(zigzag) == 25.0 and ev.reversals(np.linspace(0, 50, 303).reshape(101, 3)) == 0.0

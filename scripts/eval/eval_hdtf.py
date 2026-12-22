@@ -34,7 +34,9 @@ Protocol (also written to <out>/protocol.json):
   motion    (sang row; ditto row with --real-stats, its motion read back from its video like the real clip's)
             blinks_per_min and lip_std of the generated motion; with --real-stats also the real clip's
             (real_blinks_per_min), lip_ccc / lip_corr against the real lip trajectory, and head rotation std and mean
-            |frame-to-frame change| in degrees (mean of the 3 axes): rot_std / rot_vel, real_rot_std / real_rot_vel
+            |frame-to-frame change| in degrees (mean of the 3 axes): rot_std / rot_vel, real_rot_std / real_rot_vel,
+            and rot_rev / real_rot_rev, the head's direction reversals per second (jitter: > 0.3 degrees per frame
+            before and after)
             With --demo and --real-stats: copy_ratio, how close SANG's motion is to the footage over how close the
             real segment is (sang.eval.naturalness.copy_ratio; << 1 = replaying the footage), and the footage's own
             head rotation std / change and blink rate (demo_*: does the footage predict the segment? scripts/eval/paired.py).
@@ -52,7 +54,9 @@ Protocol (also written to <out>/protocol.json):
             hs_real / hs_foot / hs_swap rescale its head-rotation deviations to the real segment's / the footage's /
             the previous clip's footage std (does a per-person head range move FVD?); rot, rotrev, mouth, eyes swap in the
             real segment's rotation, the same played backwards, its mouth or eyes (where does the motion gap sit?).
-            hs_foot and hs_swap need --demo.
+            ot_real / ot_foot / ot_pop / ot_swap move the head to the motion spectrum of the real segment / the
+            footage (the method) / the average person / the previous clip's footage (sang.model.head_law, fitted at
+            start-up on TalkVid's validation speakers). *_foot, *_swap and ot_* need --demo.
 --n-clips N stops after the first N clips that score (a quick paired test).
 Resumable: per-clip results go to <out>/clips/<row>/<clip>.{json,npz}; a rerun skips them.
 """
@@ -78,10 +82,11 @@ from sang.data.audio import load_wav
 SR, FPS, HOP = 16000, 25, 640
 ROWS = ("real", "gt_motion", "sang", "ditto")
 ARMS = ("own", "gated", "swap", "oracle")
-ORACLE_ARMS = ("hs_real", "hs_foot", "hs_swap", "rot", "rotrev", "mouth", "eyes")
+ORACLE_ARMS = ("hs_real", "hs_foot", "hs_swap", "ot_real", "ot_foot", "ot_pop", "ot_swap", "rot", "rotrev", "mouth",
+               "eyes")
 MOTION_KEYS = ("blinks_per_min", "real_blinks_per_min", "lip_std", "lip_corr", "lip_ccc", "rot_std", "real_rot_std",
-               "rot_vel", "real_rot_vel", "copy_ratio", "demo_rot_std", "demo_rot_vel", "demo_blinks_per_min",
-               "pre_ok", "cal_accept", "cal_held0", "cal_held", "cal_theta", "cal_s", "gated_own")
+               "rot_vel", "real_rot_vel", "rot_rev", "real_rot_rev", "copy_ratio", "demo_rot_std", "demo_rot_vel",
+               "demo_blinks_per_min", "pre_ok", "cal_accept", "cal_held0", "cal_held", "cal_theta", "cal_s", "gated_own")
 METRICS = ("FID", "FVD", "CSIM", "LSE-C", "LSE-D", "PSNR", "SSIM")
 
 
@@ -91,19 +96,32 @@ def head_std(m: torch.Tensor) -> torch.Tensor:
     return to_target(m.float())[:, :3].std(0).mean()
 
 
+def reversals(rot: np.ndarray) -> float:
+    """Direction reversals per second of a head rotation path [n,3] in degrees, faster than 0.3 per frame both before
+    and after the turn."""
+    v = np.diff(rot, axis=0)
+    s = np.linalg.norm(v, axis=1)
+    return float(FPS * np.mean(((v[1:] * v[:-1]).sum(1) < 0) & (np.minimum(s[1:], s[:-1]) > 0.3)))
+
+
 def oracle_edit(arm: str, m: torch.Tensor, real: dict, foot: torch.Tensor | None = None,
-                swap_std: float | None = None) -> torch.Tensor:
+                swap: torch.Tensor | None = None, laws: dict | None = None) -> torch.Tensor:
     """SANG motion m [n,70] edited for one --oracle arm. hs_*: the head rotation keeps its mean and path, its deviations
-    scaled to the target std (head_std of the real segment / the footage motion foot / swap_std). rot, rotrev, mouth,
-    eyes: those columns of the real segment's motion real["m"] (from real["span"][0]); rotrev plays it backwards from
-    the same start. Edits happen in the wide vector, so the expression stays in the head frame."""
+    scaled to the std of the real segment / the footage motion foot / another person's footage swap. ot_*: the head
+    moved to the spectrum of the same three or, ot_pop, the population's (laws: sang.model.head_law.fit). rot, rotrev,
+    mouth, eyes: those columns of the real segment's motion real["m"] (from real["span"][0]); rotrev plays it backwards
+    from the same start. Edits happen in the wide vector, so the expression stays in the head frame."""
+    from sang.model.head_law import HEAD, match
     from sang.model.target import WIDE_REGIONS, from_wide, wide
     w = wide(m)
-    if arm.startswith("hs_"):
-        s = {"hs_real": lambda: head_std(real["m"]), "hs_foot": lambda: head_std(foot), "hs_swap": lambda: swap_std}[arm]()
+    kind, _, who = arm.partition("_")
+    person = {"real": real["m"], "foot": foot, "swap": swap}.get(who)
+    if kind == "hs":
         r = w[:, :3]
         mu = r.mean(0)
-        w[:, :3] = mu + (r - mu) * (float(s) / r.std(0).mean().clamp_min(1e-6))
+        w[:, :3] = mu + (r - mu) * (float(head_std(person)) / r.std(0).mean().clamp_min(1e-6))
+    elif kind == "ot":
+        w[:, HEAD] = match(w[:, HEAD], laws, None if who == "pop" else wide(person)[:, HEAD], prior=who != "real")
     else:
         y = wide(real["m"].to(m.device))
         if arm == "rotrev":
@@ -146,14 +164,17 @@ class Evaluator:
         self.codec = MotionCodec(device=self.dev)
         self.arc = ArcFace(device=self.dev)
         self.incep, self.i3d = InceptionFeats(self.dev), I3DFeats(self.dev)
-        self.last_t, self.last_stats, self.read, self.swap_std, self.foot_std = {}, {}, None, None, None
+        self.last_t, self.last_stats, self.read, self.swap, self.foot, self.laws = {}, {}, None, None, None, None
+        cfg = load_cfg(str(REPO / "configs/train_motion.yaml"), [])
         if "sang" in args.rows or ("ditto" in args.rows and args.real_stats):
-            cache = Path(load_cfg(str(REPO / "configs/train_motion.yaml"), [])["cache_dir"])
-            self.read = load_readouts(cache / "openness.json")
+            self.read = load_readouts(Path(cfg["cache_dir"]) / "openness.json")
         if "sang" in args.rows:
             from sang.render.pipeline import Talker
             self.talker = Talker(args.ckpt, args.sampler, self.dev, codec=self.codec)
             print(f"SANG {args.ckpt} (step {self.talker.step}), sampler {self.talker.sampler}", flush=True)
+            if any(a.startswith("ot_") for a in args.oracle):
+                from sang.model.head_law import fit
+                self.laws = fit(self.talker, cfg, round(args.seconds * FPS), round(args.demo * FPS))
 
     def gen_sang(self, frames, wav, demo=None, stats=True, arm=""):
         """sang.render.pipeline.Talker; the stage times (source, demo, audio, motion, render, paste; CUDA-synchronised)
@@ -161,11 +182,10 @@ class Evaluator:
         a = self.args
         oracle = arm in ORACLE_ARMS
         real = self.real_motion(frames) if (a.real_stats and stats) or oracle else None
-        edit = (lambda m: oracle_edit(arm, m, real, self.talker.demo_motion, self.swap_std)) if oracle else None
+        edit = (lambda m: oracle_edit(arm, m, real, self.talker.demo_motion, self.swap, self.laws)) if oracle else None
         gen, m, timer = self.talker.run(frames[0], wav, len(frames), seed=a.seed, demo=demo,
                                         render=not a.motion_only, edit=edit)
-        if self.talker.demo_motion is not None:
-            self.foot_std = float(head_std(self.talker.demo_motion))
+        self.foot = self.talker.demo_motion
         self.last_t = {f"t_{k}": v for k, v in timer.t.items()}
         if demo is not None:
             self.last_t["demo_frames"] = self.talker.demo_frames
@@ -181,7 +201,8 @@ class Evaluator:
         if self.talker.demo_motion is not None:
             from sang.model.target import to_target
             fy = to_target(self.talker.demo_motion.float().cpu())[:, :3].numpy()
-            self.last_stats.update(demo_rot_std=self.foot_std, demo_rot_vel=float(np.abs(np.diff(fy, axis=0)).mean()))
+            self.last_stats.update(demo_rot_std=float(head_std(self.foot)),
+                                   demo_rot_vel=float(np.abs(np.diff(fy, axis=0)).mean()))
             fs = self.motion_stats(self.talker.demo_motion)
             if "blinks_per_min" in fs:
                 self.last_stats["demo_blinks_per_min"] = fs["blinks_per_min"]
@@ -208,11 +229,12 @@ class Evaluator:
             g = lip[s0:s0 + len(r)]
             k = len(g)
             r = r[:k]
-            rot = lambda v: (float(v.std(0).mean()), float(np.abs(np.diff(v, axis=0)).mean()))
-            (s_1, v_1), (s_r, v_r) = rot(y[s0:s0 + k, :3].cpu().numpy()), rot(real["y"][:k, :3].numpy())
+            rot = lambda v: (float(v.std(0).mean()), float(np.abs(np.diff(v, axis=0)).mean()), reversals(v))
+            (s_1, v_1, j_1), (s_r, v_r, j_r) = rot(y[s0:s0 + k, :3].cpu().numpy()), rot(real["y"][:k, :3].numpy())
             out.update(real_blinks_per_min=len(blink_events(real["eye"])) * 60.0 * FPS / len(real["eye"]),
                        lip_ccc=ccc(g, r), lip_corr=float(np.corrcoef(g, r)[0, 1]),
-                       rot_std=s_1, real_rot_std=s_r, rot_vel=v_1, real_rot_vel=v_r)
+                       rot_std=s_1, real_rot_std=s_r, rot_vel=v_1, real_rot_vel=v_r, rot_rev=j_1,
+                       real_rot_rev=j_r)
         return out
 
     def calibrate(self, frames, footage, arms, preflight: bool) -> dict:
@@ -332,7 +354,7 @@ def run(args) -> None:
                     raise ValueError("no renderer calibration (see its [calib] line)")
                 calib = torch.load(cal_dir / f"{clip.stem}.pt")
                 calib["swap"] = torch.load(cal_dir / f"{fitted[(fitted.index(clip.stem) + 1) % len(fitted)]}.pt")["own"]
-            ev.swap_std = ev.foot_std  # hs_swap: the previous clip's footage, another person
+            ev.swap = ev.foot  # hs_swap, ot_swap: the previous clip's footage, another person
             rows_of_clip(ev, args, clip, out, i, len(clips), todo, frames, wav, demo, s0, calib)
             scored += 1
         except Exception as e:
@@ -391,7 +413,7 @@ def rows_of_clip(ev, args, clip, out, i, n, todo, frames, wav, demo, s0, calib=N
             (d / f"{clip.stem}.json").write_text(json.dumps(res))
             print(f"[{i}/{n}] {clip.stem:<28} {row:<9} = {src.name}", flush=True)
             continue
-        if arm == "hs_swap" and ev.swap_std is None:  # the first clip has no previous footage
+        if arm in ("hs_swap", "ot_swap") and ev.swap is None:  # the first clip has no previous footage
             continue
         with offsets(ev.codec.lp.spade_generator, calib[arm] if arm in ARMS else None):
             if base == "real":
@@ -518,8 +540,8 @@ def main() -> None:
     ap.add_argument("--n-clips", type=int, default=0, help="stop after this many scored clips (0 = all)")
     ap.add_argument("--motion-only", action="store_true", help="sang row motion stats only (no rendering)")
     ap.add_argument("--oracle", nargs="+", default=[], choices=ORACLE_ARMS,
-                    help="rows sang+<arm>: SANG's motion (same seed) with its head range rescaled or a real region "
-                         "swapped in (oracle_edit; evaluation only)")
+                    help="rows sang+<arm>: SANG's motion (same seed) with its head range rescaled, its head moved to a "
+                         "motion spectrum (ot_*) or a real region swapped in (oracle_edit; evaluation only)")
     args = ap.parse_args()
     args.rows = [r for b in args.rows for r in (b, *(f"{b}+{a}" for a in args.oracle if b == "sang"),
                                                 *(f"{b}+{a}" for a in ARMS if a in args.calib and b in ("gt_motion", "sang")))]
